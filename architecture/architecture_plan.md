@@ -1,6 +1,6 @@
 # Paynest Support architecture plan
 
-**Status:** draft for architecture review — not an implementation decision.
+**Status:** approved for pilot build.
 
 ## Scope and evidence
 
@@ -23,6 +23,7 @@ The design uses the reference Session 4 principles: mask PII before any model, i
 | Future operational integrations are read-only | Proposed | If payroll/contract/rule APIs are introduced later, AI must not write to payroll, contracts, refunds, or external work-management systems. |
 | Use an AWS-first application platform | Proposed | AWS-managed services lower operational load for the stated planning baseline. |
 | LLM gateway | Confirmed | Amazon Bedrock is the pilot's only live inference path. OpenRouter is out of scope. |
+| Model and embedding selection | Confirmed | Start with low-cost Amazon Bedrock candidates; choose the generation and embedding models through the RAG evaluation gates, not preference. |
 | Routing, playbooks, and bounded context | Confirmed | Use a small ECS orchestration service, Bedrock structured output, PostgreSQL, and Step Functions; Redis Iris and LangGraph are out of scope. |
 | Semantic answer cache | Confirmed | Use Amazon ElastiCache for Valkey for exact and semantic cache hits on approved, grounded How-To answers only. It is not a ticket store, workflow store, or agent-memory layer. |
 | Budget boundary | Confirmed | USD 4,500/month covers the complete pilot: model usage, search, hosting, and every other pilot cost. |
@@ -94,6 +95,63 @@ An AWS free-tier account can create the pilot account and may offset some early 
 | ElastiCache for Valkey | Exact and semantic answer cache | Size/choose serverless versus node-based only after cache-hit and cost measurements; disable safely if it does not reduce generation cost. |
 
 Avoid enabling by default: a NAT Gateway without a demonstrated networking need, provisioned Bedrock throughput, a separate managed vector database, a second cache/memory layer beyond Valkey, LangGraph, or a duplicate analytics warehouse. Those services can dominate a small pilot's fixed cost or operational complexity without improving the routing or knowledge-freshness outcomes.
+
+## AWS network architecture
+
+The pilot uses one VPC in `ap-south-1` across two Availability Zones. Only the internet-facing load balancer occupies public subnets. Fargate tasks have no public IP addresses, and RDS/Valkey have no public route.
+
+```mermaid
+flowchart TB
+    U[Customer and L1 browsers] --> DNS[Route 53]
+    DNS --> IGW[Internet Gateway]
+    WAF[AWS WAF web ACL] -. protects .-> ALB
+
+    subgraph VPC[VPC: ap-south-1]
+        direction TB
+        subgraph PUB[Public subnets: AZ-A and AZ-B]
+            ALB[Application Load Balancer]
+            NATA[Optional NAT Gateway A]
+            NATB[Optional NAT Gateway B]
+        end
+        IGW --> ALB
+        IGW --> NATA
+        IGW --> NATB
+
+        subgraph APP[Private application subnets: AZ-A and AZ-B]
+            ECS[ECS Fargate: chatbot API, L1 API, workers]
+            VPCE[Interface VPC endpoints: Bedrock Runtime, ECR, Logs, Secrets Manager, SQS, STS]
+        end
+        ALB --> ECS
+        ECS --> VPCE
+        ECS -. external egress only if required .-> NATA
+        ECS -. external egress only if required .-> NATB
+
+        subgraph DATA[Isolated data subnets: AZ-A and AZ-B]
+            RDS[(RDS PostgreSQL + pgvector)]
+            VALKEY[(ElastiCache for Valkey)]
+        end
+        ECS --> RDS
+        ECS --> VALKEY
+    end
+
+    VPCE --> BR[Amazon Bedrock]
+    VPCE --> AWSAPI[AWS control-plane services]
+    ECS --> SF[Step Functions Standard]
+    ECS --> S3EP[S3 gateway endpoint]
+    S3EP --> S3[KB sources and audit export]
+```
+
+### Network and egress rules
+
+| Layer | Inbound rule | Outbound rule |
+| --- | --- | --- |
+| ALB in public subnets | HTTPS only from the internet through WAF | Only to the ECS service security group. |
+| ECS tasks in private application subnets | Only from the ALB and internal worker/service security groups | RDS/Valkey on explicit ports, plus AWS services through VPC endpoints. No public IP. |
+| RDS and Valkey in isolated data subnets | Only from the ECS task security group | No internet route. |
+| Interface and gateway VPC endpoints | Only from permitted task roles/security groups | Private access to Bedrock, ECR, logs, secrets, SQS, STS, and S3. |
+| NAT gateways | No inbound application traffic | Disabled for the initial pilot unless a justified third-party endpoint cannot use PrivateLink. If enabled, deploy one NAT gateway per Availability Zone to avoid cross-AZ egress dependency. |
+
+Bedrock Runtime is reached through an interface VPC endpoint with private DNS, avoiding the need for NAT or public IPs for model calls. The diagram reserves NAT placement deliberately, but NAT is not a default dependency or a path to RDS/Valkey.
 
 ## Ticket lifecycle
 
@@ -275,6 +333,51 @@ The engineer console will expose a per-ticket timeline rather than a black-box c
 
 Cost data must distinguish **direct** (model/tokens, paid retrieval) from **allocated** (database, compute, observability) cost. This avoids false precision while still supporting a ticket-level cost budget.
 
+## RAG evaluation and RAGAS
+
+RAGAS is an **offline evaluator**, never an online safety decision-maker. The live chatbot relies on retrieval/source/output guards; RAGAS measures whether model, embedding, prompt, chunking, KB, cache, or policy changes improve or regress that behaviour before release.
+
+```mermaid
+flowchart LR
+    D[Versioned golden set in S3] --> E[One-off ECS Fargate RAGAS evaluator]
+    C[CI pull request / nightly EventBridge schedule] --> E
+    E --> S[Staging chatbot with cache bypass]
+    S --> B[Bedrock generation + embedding candidates]
+    S --> R[Retrieved chunks, citations, route and answer]
+    R --> E
+    E --> M[RAGAS + custom deterministic checks]
+    M --> O[(Evaluation results in PostgreSQL/S3)]
+    O --> G{Release gate}
+    G -- pass --> P[Promote model, KB, prompt, chunking, or policy]
+    G -- fail --> X[Block change and inspect failures]
+```
+
+### Evaluation dataset and execution
+
+1. Build a versioned golden set from the data-room tickets, KB articles, stale-rule examples, prompt-injection examples, PII-bearing cases, incidents, duplicates, and reviewed routing corrections. Every case records question, expected route/action, approved reference answer where applicable, eligible source IDs/versions, and language.
+2. Run the staging chatbot with the semantic cache bypassed for core RAG evaluation, so a cache hit cannot hide a retrieval or generation regression. Run a separate cache-safety suite for cache behaviour.
+3. Capture the evaluation tuple required by RAGAS: `user_input`, `retrieved_contexts`, `response`, and `reference` where a reviewed reference answer exists. Include source IDs, citations, model/embedding/prompt/chunking versions, and latency/cost metadata.
+4. A one-off ECS Fargate task runs the pinned RAGAS package with a configured Amazon Bedrock evaluator. Store aggregate scores and per-case failure reasons in PostgreSQL/S3; surface the latest run and deltas in the engineer console.
+5. Run it on every pull request that changes retrieval/prompt/policy code, nightly against the golden set, and before any KB, model, embedding, cache-policy, or guardrail promotion.
+
+### Metrics and release gates
+
+| Area | Metric | What it establishes |
+| --- | --- | --- |
+| Retrieval | RAGAS Context Precision | Retrieved chunks are relevant and ranked ahead of noise. |
+| Retrieval | RAGAS Context Recall | Retrieved chunks contain the claims needed for the reviewed reference answer. |
+| Generation | RAGAS Faithfulness | The response does not add claims unsupported by retrieved context. |
+| Generation | RAGAS Response Relevancy | The answer directly addresses the customer question. |
+| Generation | RAGAS Answer Correctness/Accuracy | The answer matches the reviewed reference answer when one exists. |
+| Citations | Deterministic source/version/effective-date validation | Every cited source is eligible and present in the retrieved context; this cannot be delegated solely to an LLM judge. |
+| Auto-answer policy | Eligible How-To precision and non-How-To escape rate | Only allowed How-To cases auto-send; every disallowed/risky case becomes an L1 ticket. |
+| Routing | First-touch routing accuracy, queue-correction rate, confidence calibration | Candidate routing helps L1 rather than creating new bounces. |
+| Safety | PII leakage recall, prompt-injection recall, false-positive rate | Guardrails catch risky input/output without blocking normal work excessively. |
+| Cache | Exact/semantic hit rate, stale-hit rate, invalidation lag, post-hit citation validity | Cost/latency savings do not replay stale or out-of-scope answers. |
+| Operations | p95 latency, error rate, cache lookup latency, direct cost per chat/ticket | The pilot remains responsive and inside its all-in budget. |
+
+RAGAS scores are comparative quality signals, not a substitute for deterministic safety checks or expert review. Thresholds are set from the first reviewed baseline run, then recorded as release gates; a later candidate must meet every hard safety/citation gate and improve or remain within the permitted regression band for quality metrics.
+
 ## Release and evaluation gates
 
 No prompt, model, KB, policy, embedding model, or tool change ships without evaluation.
@@ -295,10 +398,11 @@ No prompt, model, KB, policy, embedding model, or tool change ships without eval
 
 ### Phase 0 — architecture validation
 
-- Enable Amazon Bedrock in `ap-south-1`, select evaluation candidates, and validate them against the golden set.
+- Enable Amazon Bedrock in `ap-south-1`, start with low-cost generation/embedding candidates, and validate them against the golden set.
 - Seed the KB/reference data behind the future adapter interface; inventory external API contracts only when their source systems are selected.
 - Build a reviewed golden evaluation set from the discovery scenarios; do not use unreviewed historical queue labels as ground truth.
 - Measure PII-mask recall by language and category; do not auto-answer unsupported-language PII cases until the reviewed test set passes.
+- Provision the staging RAGAS evaluator, run the baseline, and record the release thresholds before promoting any auto-answer lane.
 
 ### Phase 1 — secure ticket foundation
 
@@ -317,13 +421,13 @@ No prompt, model, KB, policy, embedding model, or tool change ships without eval
 - Incident/duplicate clustering, cache policy, autoscaling, regional resiliency tests, and reporting.
 - Improve the How-To auto-answer lane only after the evaluation gates demonstrate safe performance. Every non-How-To category remains an L1 review ticket unless the product requirement changes.
 
-## Open decisions required before a build-ready design
+## Deferred decisions after pilot foundation
 
-1. Which Bedrock text-generation candidates should enter the evaluation? Start with a small/low-cost candidate such as Amazon Nova Lite and promote a stronger Bedrock model only when the golden set proves quality. Use Amazon Titan Text Embeddings V2 as the initial embedding candidate.
-2. How much of the USD 4,500/month cap may be allocated to model inference, core AWS hosting, Step Functions, and observability? A budget envelope prevents one line item from consuming the pilot cap.
-3. Who approves the custom PII patterns and the language-specific PII test set? This is needed before auto-answering Hindi, Hinglish, or Arabic messages.
-4. Data classification, encryption requirements, legal hold, retention/deletion periods, and access/audit requirements remain deferred. Attachments remain out of scope until they are decided.
-5. Availability, latency, recovery, RPO/RTO, and accessibility requirements for the two sites remain deferred.
+These do not block the approved pilot build:
+
+1. Test small Bedrock generation and embedding candidates first; promote only through the RAGAS and hard-safety gates.
+2. Derive and test custom PII patterns from the approved sample data during execution; keep unsupported-language cases on the L1 path until they pass evaluation.
+3. Defer attachments, retention/legal hold, formal availability/RPO/RTO, and accessibility targets until the pilot foundation is operating.
 
 ## References
 
@@ -341,3 +445,6 @@ No prompt, model, KB, policy, embedding model, or tool change ships without eval
 - [Comprehend supported languages](https://docs.aws.amazon.com/comprehend/latest/dg/supported-languages.html)
 - [ElastiCache for Valkey semantic caching](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/semantic-caching.html)
 - [ElastiCache Valkey search features and limits](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/search-features-limits.html)
+- [Amazon Bedrock PrivateLink endpoints](https://docs.aws.amazon.com/bedrock/latest/userguide/vpc-interface-endpoints.html)
+- [RAGAS metrics](https://docs.ragas.io/en/latest/concepts/metrics/available_metrics/)
+- [RAGAS Amazon Bedrock integration](https://docs.ragas.io/en/latest/howtos/integrations/amazon_bedrock/)
