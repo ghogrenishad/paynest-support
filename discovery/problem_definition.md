@@ -1,15 +1,6 @@
-# **Session 2 · Defining the problem**
+# **Problem Definition**
 
 Ramco Payce thinks it has a **volume** problem. The data says it has a **routing** problem and a **knowledge freshness** problem, and together they cause 59.9% of SLA credits. In Session 1 pods decoded the client and read the transcripts. Today they turn that into one clear problem statement, then see which architecture actually solves it.
-
-| Part | Time | Pods produce |
-| :---- | :---- | :---- |
-| 1\. Report back: each pod names the problem in one sentence | 15 min | One sentence each, on the board |
-| 2\. Prove it: link every claim to a file or ticket id | 45 min | Ranked problem list with facts |
-| 3\. Reveal: walk through this tab | 20 min | "It is / it is not" statement |
-| 4\. Architectures A0–A6 | 40 min | Which rung fixes which problem |
-
-***Say it like this:** "A problem statement has two halves: 'The problem is…' and 'The problem is not…'. The second half is the one that saves the client money."*
 
 ## **The problem in one sentence**
 
@@ -28,8 +19,6 @@ Ramco Payce thinks it has a **volume** problem. The data says it has a **routing
 | Cost per ticket | USD 6.20 before credits |  |
 | AI budget cap (CFO) | USD 4,500 a month | Must hold in payroll week too |
 |  |  |  |
-
-***Say it like this:** "Three numbers: 70% of the load lands in one week, 60% of the credits come from two causes, and USD 4,500 is the most the CFO will spend. Every architecture today is judged against those three."*
 
 ## **Problem 1: tickets go to the wrong team (misrouting)**
 
@@ -58,8 +47,6 @@ Ramco Payce thinks it has a **volume** problem. The data says it has a **routing
 4. Enterprise P2 has a 24 h target, and it was used up before the right team saw the ticket.
 
 **Worked example 2, PN-101055** (partner portal, Falcon Trading, tenant: null): "Payroll run stuck at Processing." It was filed as **Leave & Attendance**, got a holding reply after 4.5 hours, was reassigned, and closed 6 days later.
-
-***Ask the class:** "What fixes misrouting: a better dropdown, or reading the text?" Expected answer: reading the text, plus checking the customer's tenant and run status. A classifier that runs on every ticket at intake is the cheapest high-value AI in this case.*
 
 ## **Problem 2: answers come from an out-of-date KB (stale knowledge)**
 
@@ -136,11 +123,10 @@ These aren't the main source of credits, but any design that ignores them fails 
 | "The vendor was bad; a better model fixes it" | Rohan | The pilot failed on stale facts, no tenant context and surge pricing, not model quality |
 | "Volume explains the credits" | Desk notes | Volume rose 9% while credits more than doubled |
 
-***Ask the class:** "Rohan asked for a chatbot that cuts 30% of headcount. Which of the six problems would that chatbot fix?" Expected answer: almost none. It targets How-To (4.8% of credits) and, without effective dates, would repeat problem 2 faster.*
 
 ## **What we need to solve**
 
-**Problem statement (what a strong pod writes):** "The problem is that payroll and statutory tickets reach the wrong team and get answers from out-of-date articles during payroll week, which causes 59.9% of SLA credits. The problem is not agent speed, How-To volume or the choice of model."
+**Problem statement:** "The problem is that payroll and statutory tickets reach the wrong team and get answers from out-of-date articles during payroll week, which causes 59.9% of SLA credits. The problem is not agent speed, How-To volume or the choice of model."
 
 **So the system we design must:**
 
@@ -168,8 +154,6 @@ These aren't the main source of credits, but any design that ignores them fails 
 **Success metrics the CFO would sign:** SLA credits per quarter, cost per resolved ticket, reopen rate, and first-touch routing accuracy. "Customer happiness" and "tickets deflected" don't pass the CFO test.
 
 ## **The 14 sample tickets**
-
-Real rows from the data room, one or more per problem. Use them for the group exercise and as break-it tickets for the architectures below. Routes: auto\_answer (cited, cacheable), draft\_for\_agent (AI drafts, a human sends), route\_queue, incident, human\_review, block.
 
 | Id | Message (shortened) | Problem | Expected route |
 | :---- | :---- | :---- | :---- |
